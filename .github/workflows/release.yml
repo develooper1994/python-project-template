@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: commit
+        shell: bash
+        run: printf 'sha=%s\n' "$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'push'
+        name: Require a matching stable tag in default-branch history
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          PUBLISH_PYPI: ${{ vars.PUBLISH_PYPI }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/heads/$DEFAULT_BRANCH"
+          git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEFAULT_BRANCH"
+          [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$(git rev-parse HEAD)" ]]
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+
+          with open("pyproject.toml", "rb") as metadata:
+              project = tomllib.load(metadata)["project"]
+          version = project["version"]
+          tag = os.environ["RELEASE_TAG"]
+          if re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version) is None:
+              raise SystemExit("Use a stable MAJOR.MINOR.PATCH package version")
+          if tag != f"v{version}":
+              raise SystemExit("Tag does not match pyproject.toml")
+          if os.environ.get("PUBLISH_PYPI") == "true" and project["name"] == "python-cli-template":
+              raise SystemExit("Choose a distinct package name before enabling PyPI publication")
+          PY
+
+  verify:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [validate, verify]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.PUBLISH_PYPI == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-python-dist
+          path: dist
+      - name: Recheck the tag against the tested commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          TESTED_COMMIT: ${{ needs.validate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          target="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object | [.type, .sha] | @tsv')"
+          read -r kind oid <<< "$target"
+          for _ in 1 2 3 4; do
+            [[ "$kind" == tag ]] || break
+            [[ "$oid" =~ ^[0-9a-f]{40}$ ]]
+            target="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$oid" --jq '.object | [.type, .sha] | @tsv')"
+            read -r kind oid <<< "$target"
+          done
+          [[ "$kind" == commit && "$oid" == "$TESTED_COMMIT" ]]
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14
