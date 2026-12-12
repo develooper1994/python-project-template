@@ -1,6 +1,6 @@
 # Direct CI tool versions; refresh deliberately when adding Python versions.
 build==1.3.0
 mypy==1.18.2
-pytest==8.4.2
+pytest==9.2.0
 ruff==0.13.3
 twine==6.2.0
